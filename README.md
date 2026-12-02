@@ -71,7 +71,27 @@ Cara mendapatkan Client ID (gratis):
    Isi **Authorized JavaScript origins** dengan `http://localhost:3000` dan `http://localhost`.
 4. Salin Client ID ke `GOOGLE_CLIENT_ID` di `.env`, lalu jalankan ulang server.
 
-## Deploy Online (Netlify + Turso, gratis)
+## Deploy Online (Cloudflare Workers + Turso, gratis) — utama
+
+Tampilan (folder `public/`) dan server (`server.js`) berjalan di **Cloudflare Workers**; database di **Turso**.
+File pengaturan: `wrangler.toml` dan folder `cloudflare/`.
+
+1. Buat database di Turso (lihat langkah "Buat database di Turso" di bawah).
+2. Buat akun gratis di https://dash.cloudflare.com/sign-up.
+3. Di folder aplikasi, jalankan:
+   ```
+   npx -y wrangler@4.168.0 login      # browser terbuka -> klik Allow
+   npm run cf:deploy                   # upload aplikasi
+   ```
+   Hasilnya: `https://boysclub-it.<nama-akun>.workers.dev`
+4. Di dashboard Cloudflare: **Workers & Pages → boysclub-it → Settings → Variables and Secrets → Add**,
+   isi sebagai **Secret**: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_EMAILS`, `ADMIN_KODE`.
+   (Disimpan di Cloudflare, bukan di `wrangler.toml`, supaya tidak ikut ter-upload ke GitHub.)
+5. Setelah mengubah kode, jalankan lagi `npm run cf:deploy`.
+
+Coba versi Cloudflare di laptop: `npm run cf:dev` → http://localhost:8787 (isi rahasia di file `.dev.vars`, format sama dengan `.env`).
+
+## Deploy Online alternatif (Netlify + Turso, gratis)
 
 Aplikasi bisa berjalan di dua tempat dengan kode yang sama:
 

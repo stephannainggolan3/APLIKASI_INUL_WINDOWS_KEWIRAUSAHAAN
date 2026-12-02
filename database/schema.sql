@@ -94,8 +94,23 @@ CREATE TABLE IF NOT EXISTS pesanan (
     status           TEXT    NOT NULL DEFAULT 'menunggu'
                      CHECK (status IN ('menunggu', 'dikonfirmasi', 'diproses', 'selesai', 'dibatalkan')),
     catatan_admin    TEXT,
+    -- belum -> menunggu (bukti QRIS sudah diupload, belum dicek admin) -> lunas
+    status_bayar     TEXT    NOT NULL DEFAULT 'belum'
+                     CHECK (status_bayar IN ('belum', 'menunggu', 'lunas')),
     dibuat_pada      TEXT    NOT NULL DEFAULT (datetime('now', '+7 hours')),
     diperbarui_pada  TEXT    NOT NULL DEFAULT (datetime('now', '+7 hours'))
+);
+
+-- ---------------------------------------------------------------------
+-- 4a. BUKTI_BAYAR : foto bukti pembayaran QRIS (satu per pesanan)
+--     Disimpan di database sebagai data URL karena hosting serverless
+--     (Cloudflare/Netlify) tidak punya penyimpanan file permanen.
+--     Dipisah dari tabel pesanan supaya query daftar pesanan tetap ringan.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS bukti_bayar (
+    pesanan_id    INTEGER PRIMARY KEY REFERENCES pesanan(id) ON DELETE CASCADE,
+    gambar        TEXT    NOT NULL,
+    dikirim_pada  TEXT    NOT NULL DEFAULT (datetime('now', '+7 hours'))
 );
 
 -- ---------------------------------------------------------------------
@@ -122,12 +137,15 @@ CREATE INDEX IF NOT EXISTS ix_pesanan_status    ON pesanan (status);
 
 -- ---------------------------------------------------------------------
 -- VIEW : detail pesanan lengkap (untuk riwayat & dashboard admin)
+-- Dibuat ulang setiap server start supaya kolom baru ikut masuk ke view lama.
 -- ---------------------------------------------------------------------
-CREATE VIEW IF NOT EXISTS v_pesanan_detail AS
+DROP VIEW IF EXISTS v_pesanan_detail;
+CREATE VIEW v_pesanan_detail AS
 SELECT
     p.id,
     p.kode_pesanan,
     p.status,
+    p.status_bayar,
     p.jadwal_tanggal,
     p.jadwal_jam,
     p.lokasi,

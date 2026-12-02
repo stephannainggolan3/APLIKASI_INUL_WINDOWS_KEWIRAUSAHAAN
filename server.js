@@ -1,6 +1,7 @@
 // BoysClub IT - Server API pemesanan jasa IT
-// Berjalan di laptop (`npm start`) maupun di Netlify Functions (netlify/functions/api.js).
-process.env.TZ = 'Asia/Jakarta'; // jadwal & kode pesanan selalu memakai WIB, di server mana pun
+// Berjalan di laptop (`npm start`), Cloudflare Workers (cloudflare/worker.js)
+// maupun Netlify Functions (netlify/functions/api.js).
+const DI_CLOUDFLARE = !!process.env.CLOUDFLARE_WORKER;
 
 const express = require('express');
 const path = require('path');
@@ -21,6 +22,7 @@ const scrypt = promisify(crypto.scrypt);
 // Slot jam layanan yang tersedia setiap hari (istirahat 12:00)
 const JAM_LAYANAN = ['08:00', '09:00', '10:00', '11:00', '13:00', '14:00', '15:00', '16:00'];
 const STATUS = ['menunggu', 'dikonfirmasi', 'diproses', 'selesai', 'dibatalkan'];
+const STATUS_BAYAR = ['belum', 'menunggu', 'lunas'];
 
 // Waktu sekarang (WIB) di SQL - server database (Turso) memakai UTC
 const SEKARANG = "datetime('now','+7 hours')";
@@ -28,18 +30,51 @@ const SEKARANG = "datetime('now','+7 hours')";
 let googleClient = null; // dimuat hanya jika login Google dipakai
 function klienGoogle() {
   if (!googleClient) {
-    const { OAuth2Client } = require('google-auth-library');
+    const namaModul = 'google-auth-library'; // tidak ikut dibundel untuk Cloudflare
+    const { OAuth2Client } = require(namaModul);
     googleClient = new OAuth2Client();
   }
   return googleClient;
 }
 
 const app = express();
-// Di hosting (Netlify/Railway/Render) aplikasi berada di belakang proxy HTTPS:
+// Di hosting (Cloudflare/Netlify/Railway/Render) aplikasi berada di belakang proxy HTTPS:
 // agar cookie login bertanda Secure dan IP pengunjung terbaca dengan benar.
 if (process.env.TRUST_PROXY || process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
-  || process.env.RAILWAY_ENVIRONMENT || process.env.RENDER) {
+  || process.env.RAILWAY_ENVIRONMENT || process.env.RENDER || DI_CLOUDFLARE) {
   app.set('trust proxy', 1);
+}
+// Cloudflare selalu HTTPS & memberi IP asli pengunjung lewat header cf-connecting-ip
+const koneksiAman = (req) => req.secure || DI_CLOUDFLARE;
+const ipKlien = (req) => req.headers['cf-connecting-ip'] || req.ip;
+
+// Pembaca body JSON sederhana (pengganti express.json, yang tidak bisa berjalan di Cloudflare Workers)
+function bacaJson(batasByte) {
+  const urai = (req, teksBody, next) => {
+    if (!teksBody.trim()) { req.body = {}; return next(); }
+    try { req.body = JSON.parse(teksBody); } catch {
+      return next(Object.assign(new Error('JSON rusak'), { type: 'entity.parse.failed' }));
+    }
+    next();
+  };
+  return (req, res, next) => {
+    // serverless-http (Netlify) sudah menaruh body mentah di req.body sebagai Buffer
+    const mentah = Buffer.isBuffer(req.body) ? req.body : null;
+    req.body = {};
+    if (!/application\/json/i.test(req.headers['content-type'] || '')) return next();
+    if (Number(req.headers['content-length']) > batasByte || (mentah && mentah.length > batasByte)) {
+      return gagal(res, 413, 'Data terlalu besar.');
+    }
+    if (mentah) return urai(req, mentah.toString('utf8'), next);
+    const potongan = []; let ukuran = 0, selesai = false;
+    req.on('data', (c) => {
+      ukuran += c.length;
+      if (ukuran > batasByte && !selesai) { selesai = true; gagal(res, 413, 'Data terlalu besar.'); req.destroy?.(); return; }
+      potongan.push(Buffer.from(c));
+    });
+    req.on('end', () => { if (!selesai) { selesai = true; urai(req, Buffer.concat(potongan).toString('utf8'), next); } });
+    req.on('error', (err) => { if (!selesai) { selesai = true; next(err); } });
+  };
 }
 
 // Netlify meneruskan /api/* ke /.netlify/functions/api/* -> kembalikan ke /api/*
@@ -48,20 +83,28 @@ app.use((req, res, next) => {
   if (req.url.startsWith(awalan)) req.url = '/api' + (req.url.slice(awalan.length) || '/');
   next();
 });
-app.use(express.json({ limit: '20kb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+// Foto bukti bayar (sudah dikecilkan di browser) butuh batas lebih besar dari request biasa
+const BATAS_BUKTI = 800 * 1024;
+const bacaJsonBiasa = bacaJson(20 * 1024), bacaJsonBukti = bacaJson(BATAS_BUKTI);
+const RUTE_BUKTI = /^\/api\/pesanan\/[^/]+\/bukti$/;
+app.use((req, res, next) => (RUTE_BUKTI.test(req.path) ? bacaJsonBukti : bacaJsonBiasa)(req, res, next));
+// Di Cloudflare, file tampilan (public/) disajikan langsung oleh Cloudflare
+if (!DI_CLOUDFLARE) app.use(express.static(path.join(__dirname, 'public')));
 
 // Alamat lama halaman admin -> sekarang menyatu di aplikasi
 app.get(['/admin', '/admin.html'], (req, res) => res.redirect('/#admin'));
 
 // ---------------------------------------------------------------- helper
 const pad = (n) => String(n).padStart(2, '0');
-const ymdLokal = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const jamLokal = (d = new Date()) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+// Waktu WIB (UTC+7) dihitung manual -> sama di laptop, Netlify, maupun Cloudflare
+const wib = (d = new Date()) => new Date(d.getTime() + 7 * 3600 * 1000);
+const ymdUtc = (d) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+const ymdLokal = () => ymdUtc(wib());
+const jamLokal = () => { const d = wib(); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; };
 
 function tanggalValid(s) {
   if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
-  return ymdLokal(new Date(`${s}T00:00:00`)) === s; // menolak 2026-02-31 dsb.
+  return ymdUtc(new Date(`${s}T00:00:00Z`)) === s; // menolak 2026-02-31 dsb.
 }
 
 // Normalisasi nomor HP Indonesia ke format 08xxxxxxxxxx
@@ -75,8 +118,7 @@ function normalisasiHp(v) {
 const teks = (v, max) => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').slice(0, max) : '');
 
 function buatKodePesanan() {
-  const d = new Date();
-  const tgl = `${String(d.getFullYear()).slice(2)}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+  const tgl = ymdLokal().slice(2).replace(/-/g, '');
   return `BC-${tgl}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 }
 
@@ -111,7 +153,7 @@ function bacaCookie(req, nama) {
 
 function setCookieSesi(req, res, token, maxAgeDetik) {
   res.append('Set-Cookie',
-    `bc_sesi=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeDetik}${req.secure ? '; Secure' : ''}`);
+    `bc_sesi=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeDetik}${koneksiAman(req) ? '; Secure' : ''}`);
 }
 
 const isAdminEmail = (email) => ADMIN_EMAILS.includes(String(email).toLowerCase());
@@ -275,7 +317,7 @@ app.post('/api/auth/daftar', h(async (req, res) => {
   // Email admin: wajib kode admin agar orang lain tidak bisa mendaftar memakai email admin
   if (isAdminEmail(email)) {
     if (!ADMIN_KODE) return gagal(res, 403, 'Pendaftaran admin belum diatur: isi ADMIN_KODE di pengaturan server.');
-    const kunci = `kode|${req.ip}`;
+    const kunci = `kode|${ipKlien(req)}`;
     if (terblokir(kunci)) return gagal(res, 429, 'Terlalu banyak percobaan kode admin. Coba lagi dalam 15 menit.');
     if (!samaPersis(teks(b.kode_admin, 100), ADMIN_KODE)) {
       if (b.kode_admin) catatGagal(kunci);
@@ -307,7 +349,7 @@ app.post('/api/auth/masuk', h(async (req, res) => {
   const password = typeof b.password === 'string' ? b.password.slice(0, 200) : '';
   if (!email || !password) return gagal(res, 400, 'Email dan password wajib diisi.');
 
-  const kunci = `${req.ip}|${email}`;
+  const kunci = `${ipKlien(req)}|${email}`;
   if (terblokir(kunci)) return gagal(res, 429, 'Terlalu banyak percobaan gagal. Coba lagi dalam 15 menit.');
 
   const akun = await db.get('SELECT * FROM akun WHERE email = ?', email);
@@ -389,7 +431,7 @@ app.put('/api/akun/profil', perluMasuk, h(async (req, res) => {
 app.get('/api/akun/pesanan', perluMasuk, h(async (req, res) => {
   if (!req.akun.pelanggan_id) return res.json([]);
   res.json(await db.all(
-    `SELECT kode_pesanan, status, jadwal_tanggal, jadwal_jam, lokasi, jumlah_unit, total_harga,
+    `SELECT kode_pesanan, status, status_bayar, jadwal_tanggal, jadwal_jam, lokasi, jumlah_unit, total_harga,
             paket_nama, durasi_bulan, layanan, catatan_admin, dibuat_pada
        FROM v_pesanan_detail WHERE pelanggan_id = ? ORDER BY id DESC`, req.akun.pelanggan_id));
 }));
@@ -423,12 +465,18 @@ app.post('/api/pesanan', h(async (req, res) => {
     : [];
   if (layananIds.length === 0) throw new HttpError(400, 'Pilih minimal satu layanan.');
   const layanan = await db.all(
-    `SELECT id, nama FROM layanan WHERE aktif = 1 AND id IN (${layananIds.map(() => '?').join(',')})`, ...layananIds);
+    `SELECT id, kode, nama FROM layanan WHERE aktif = 1 AND id IN (${layananIds.map(() => '?').join(',')})`, ...layananIds);
   if (layanan.length !== layananIds.length) throw new HttpError(400, 'Layanan yang dipilih tidak valid.');
+  if (layanan.length > 1 && layanan.some((l) => l.kode === 'WIN')) {
+    throw new HttpError(400, 'Instalasi Windows dipesan terpisah dan tidak bisa digabung dengan layanan lain.');
+  }
 
   // Paket & jumlah unit
   const paket = await db.get('SELECT * FROM paket WHERE id = ? AND aktif = 1', Number(b.paket_id) || 0);
   if (!paket) throw new HttpError(400, 'Paket tidak valid.');
+  if (layanan.some((l) => l.kode === 'WIN') && paket.durasi_bulan !== 1) {
+    throw new HttpError(400, 'Instalasi Windows hanya tersedia dengan paket Bulanan (Rp 50.000 / unit).');
+  }
   const unit = Number(b.jumlah_unit ?? 1);
   if (!Number.isInteger(unit) || unit < 1 || unit > 100) throw new HttpError(400, 'Jumlah unit harus 1 - 100.');
 
@@ -456,6 +504,29 @@ app.post('/api/pesanan', h(async (req, res) => {
     return id;
   });
   res.status(201).json(await db.get('SELECT * FROM v_pesanan_detail WHERE id = ?', pesananId));
+}));
+
+// Upload bukti pembayaran QRIS. Pemesan tanpa akun dikenali dari No. HP pemesan,
+// karena kode pesanan saja terlalu pendek untuk dijadikan bukti kepemilikan.
+app.post('/api/pesanan/:kode/bukti', h(async (req, res) => {
+  const b = req.body || {};
+  const p = await db.get(
+    `SELECT p.id, p.status, p.status_bayar, p.pelanggan_id, pl.no_hp
+       FROM pesanan p JOIN pelanggan pl ON pl.id = p.pelanggan_id WHERE p.kode_pesanan = ?`, String(req.params.kode));
+  const pemilik = p && ((req.akun && req.akun.pelanggan_id === p.pelanggan_id) || normalisasiHp(b.no_hp) === p.no_hp);
+  if (!pemilik) throw new HttpError(404, 'Pesanan tidak ditemukan.');
+  if (p.status === 'dibatalkan') throw new HttpError(400, 'Pesanan ini sudah dibatalkan.');
+  if (p.status_bayar === 'lunas') throw new HttpError(400, 'Pesanan ini sudah lunas.');
+  if (typeof b.gambar !== 'string' || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.gambar)) {
+    throw new HttpError(400, 'File bukti harus berupa gambar (JPG/PNG).');
+  }
+  await db.transaction(async (t) => {
+    await t.run(
+      `INSERT INTO bukti_bayar (pesanan_id, gambar) VALUES (?, ?)
+       ON CONFLICT (pesanan_id) DO UPDATE SET gambar = excluded.gambar, dikirim_pada = ${SEKARANG}`, p.id, b.gambar);
+    await t.run(`UPDATE pesanan SET status_bayar = 'menunggu', diperbarui_pada = ${SEKARANG} WHERE id = ?`, p.id);
+  });
+  res.json({ status_bayar: 'menunggu' });
 }));
 
 // ------------------------------------------------------------- API admin
@@ -492,6 +563,27 @@ app.patch('/api/admin/pesanan/:id', perluAdmin, h(async (req, res) => {
     }
     throw err;
   }
+  res.json(await db.get('SELECT * FROM v_pesanan_detail WHERE id = ?', id));
+}));
+
+app.get('/api/admin/pesanan/:id/bukti', perluAdmin, h(async (req, res) => {
+  const bukti = await db.get('SELECT gambar, dikirim_pada FROM bukti_bayar WHERE pesanan_id = ?', Number(req.params.id) || 0);
+  if (!bukti) return gagal(res, 404, 'Bukti pembayaran belum dikirim.');
+  res.json(bukti);
+}));
+
+// Admin menandai lunas (setelah cek mutasi QRIS / bayar tunai) atau menolak bukti.
+// Bukti yang ditolak dihapus supaya pelanggan mengupload ulang.
+app.patch('/api/admin/pesanan/:id/bayar', perluAdmin, h(async (req, res) => {
+  const id = Number(req.params.id);
+  const { status_bayar } = req.body || {};
+  if (!STATUS_BAYAR.includes(status_bayar) || status_bayar === 'menunggu') return gagal(res, 400, 'Status pembayaran tidak valid.');
+  const ada = await db.transaction(async (t) => {
+    const r = await t.run(`UPDATE pesanan SET status_bayar = ?, diperbarui_pada = ${SEKARANG} WHERE id = ?`, status_bayar, id);
+    if (status_bayar === 'belum') await t.run('DELETE FROM bukti_bayar WHERE pesanan_id = ?', id);
+    return r.changes > 0;
+  });
+  if (!ada) return gagal(res, 404, 'Pesanan tidak ditemukan.');
   res.json(await db.get('SELECT * FROM v_pesanan_detail WHERE id = ?', id));
 }));
 

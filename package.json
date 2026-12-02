@@ -6,7 +6,9 @@
   "private": true,
   "scripts": {
     "start": "node --no-warnings --env-file-if-exists=.env server.js",
-    "dev": "node --no-warnings --env-file-if-exists=.env --watch server.js"
+    "dev": "node --no-warnings --env-file-if-exists=.env --watch server.js",
+    "cf:dev": "npx -y wrangler@4.168.0 dev",
+    "cf:deploy": "npx -y wrangler@4.168.0 deploy"
   },
   "engines": {
     "node": ">=22.13"

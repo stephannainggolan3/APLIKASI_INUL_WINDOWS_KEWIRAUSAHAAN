@@ -16,6 +16,8 @@ const TURSO_TOKEN = (process.env.TURSO_AUTH_TOKEN || '').trim();
 
 // Baca file .sql (lokasinya berbeda saat berjalan di Netlify Functions)
 function bacaSql(nama) {
+  // Cloudflare Workers tidak punya folder file: isi .sql sudah disisipkan oleh cloudflare/worker.js
+  if (globalThis.__BC_SQL__?.[nama]) return globalThis.__BC_SQL__[nama];
   const kandidat = [
     path.join(__dirname, 'database', nama),
     path.join(process.cwd(), 'database', nama),
@@ -99,17 +101,17 @@ function driverLokal() {
   };
 }
 
-// Di Netlify (serverless) tidak ada penyimpanan file permanen -> Turso wajib diatur
+// Di Cloudflare / Netlify (serverless) tidak ada penyimpanan file permanen -> Turso wajib diatur
 function driverBelumDiatur() {
   const tolak = async () => {
-    const err = new Error('Database belum diatur: isi TURSO_DATABASE_URL dan TURSO_AUTH_TOKEN di Environment variables Netlify, lalu deploy ulang.');
+    const err = new Error('Database belum diatur: isi TURSO_DATABASE_URL dan TURSO_AUTH_TOKEN di pengaturan hosting (Cloudflare: Settings > Variables and Secrets), lalu deploy ulang.');
     err.status = 503;
     throw err;
   };
   return { jenis: 'belum diatur', all: tolak, get: tolak, run: tolak, exec: tolak, transaction: tolak };
 }
 
-const diServerless = !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+const diServerless = !!(process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.CLOUDFLARE_WORKER);
 const db = TURSO_URL ? driverTurso() : diServerless ? driverBelumDiatur() : driverLokal();
 
 // Migrasi: tabel akun versi lama (hanya Google) -> versi baru (email + password / Google)
@@ -145,6 +147,12 @@ function init() {
       if (kolomAkun.length && !kolomAkun.includes('password_hash')) {
         await db.exec(MIGRASI_AKUN);
         console.log('Database: tabel akun diperbarui untuk login email + password.');
+      }
+      const kolomPesanan = (await db.all('PRAGMA table_info(pesanan)')).map((k) => k.name);
+      if (kolomPesanan.length && !kolomPesanan.includes('status_bayar')) {
+        await db.exec(`ALTER TABLE pesanan ADD COLUMN status_bayar TEXT NOT NULL DEFAULT 'belum'
+                         CHECK (status_bayar IN ('belum', 'menunggu', 'lunas'));`);
+        console.log('Database: kolom status_bayar ditambahkan untuk pembayaran QRIS.');
       }
       await db.exec(bacaSql('schema.sql'));
       const { n } = await db.get('SELECT COUNT(*) AS n FROM layanan');

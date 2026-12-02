@@ -33,12 +33,15 @@ const ICON = {
   edit: svg('<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>'),
   mail: svg('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.5 6.5l8.5 6.5 8.5-6.5"/>'),
   lock: svg('<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
+  download: svg('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>'),
 };
 
 // --------------------------------------------------------------- helper
 const BULAN = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
 const BULAN_PENDEK = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 const STATUS = ['menunggu', 'dikonfirmasi', 'diproses', 'selesai', 'dibatalkan'];
+const LABEL_BAYAR = { belum: 'Belum bayar', menunggu: 'Menunggu verifikasi', lunas: 'Lunas' };
+const badgeBayar = (s) => `<span class="status bayar-${s}">${LABEL_BAYAR[s]}</span>`;
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const rupiah = (n) => 'Rp ' + new Intl.NumberFormat('id-ID').format(n);
@@ -86,11 +89,21 @@ const state = {
   form: FORM_KOSONG(), errors: {},
   hasil: null, sending: false,
   riwayat: null,
+  bayar: null,           // { kode, total, no_hp, status_bayar, gambar, sending } -> layar Pembayaran QRIS
   profil: { form: FORM_KOSONG(), errors: {}, daftar: false, saving: false },
-  admin: { ringkasan: null, pesanan: null, filter: '', detailId: null, draft: null, saving: false },
+  admin: { ringkasan: null, pesanan: null, filter: '', detailId: null, draft: null, saving: false, bukti: null },
 };
 const paketDipilih = () => state.paket.find((p) => p.id === state.paketId);
 const layananDipilih = () => state.layanan.filter((l) => state.pilihan.has(l.id));
+// Instalasi Windows hanya bisa memakai paket Bulanan (Rp 50.000 / unit)
+const adaWindows = () => layananDipilih().some((l) => l.kode === 'WIN');
+const paketTersedia = () => adaWindows()
+  ? state.paket.filter((p) => p.durasi_bulan === 1)
+  : state.paket;
+function sesuaikanPaket() {
+  const daftar = paketTersedia();
+  if (!daftar.some((p) => p.id === state.paketId)) state.paketId = daftar[0]?.id ?? null;
+}
 
 function dariProfil() {
   const p = state.user?.profil;
@@ -114,6 +127,57 @@ function render() {
   const s = SCREENS[stack[stack.length - 1]];
   $app.innerHTML = `<section class="screen">${s.view()}</section>`;
   s.mount?.();
+  simpanPosisi();
+}
+
+// Posisi layar + isian pesanan disimpan per tab browser supaya refresh tidak kembali ke Beranda.
+// Password dan foto bukti bayar sengaja tidak ikut disimpan.
+const KUNCI_POSISI = 'bc_posisi';
+function simpanPosisi() {
+  const posisi = {
+    stack,
+    pilihan: [...state.pilihan], paketId: state.paketId, unit: state.unit, bulan: ymd(state.bulan),
+    tanggal: state.tanggal, jam: state.jam, form: state.form, hasil: state.hasil,
+    bayar: state.bayar && { ...state.bayar, gambar: null, sending: false },
+    authMode: state.auth.mode, setelahMasuk: state.setelahMasuk,
+    profil: { form: state.profil.form, daftar: state.profil.daftar },
+    admin: { filter: state.admin.filter, detailId: state.admin.detailId, draft: state.admin.draft },
+  };
+  try { sessionStorage.setItem(KUNCI_POSISI, JSON.stringify(posisi)); } catch {} // mode privat: refresh kembali ke Beranda
+}
+
+// Syarat agar sebuah layar bisa dibuka lagi setelah refresh
+const SYARAT_LAYAR = {
+  konfirmasi: () => paketDipilih() && state.tanggal && state.jam,
+  selesai: () => state.hasil,
+  bayar: () => state.bayar,
+  masuk: () => !state.user,
+  profil: () => state.user,
+  admin: () => state.user?.admin,
+  adminDetail: () => state.user?.admin && state.admin.detailId && state.admin.draft,
+};
+
+function pulihkanPosisi() {
+  let p;
+  try { p = JSON.parse(sessionStorage.getItem(KUNCI_POSISI)); } catch { return false; }
+  if (!p?.stack?.length) return false;
+  const [y, m] = p.bulan.split('-').map(Number);
+  const bulan = new Date(y, m - 1, 1);
+  Object.assign(state, {
+    pilihan: new Set(p.pilihan), paketId: p.paketId, unit: p.unit, bulan: bulan < BULAN_INI ? new Date(BULAN_INI) : bulan,
+    tanggal: p.tanggal, jam: p.jam, form: p.form, hasil: p.hasil, bayar: p.bayar, setelahMasuk: p.setelahMasuk,
+  });
+  state.auth.mode = p.authMode;
+  Object.assign(state.profil, p.profil);
+  Object.assign(state.admin, p.admin);
+  if (!p.stack.every((nama) => SCREENS[nama] && (SYARAT_LAYAR[nama]?.() ?? true))) return false;
+
+  stack.push(...p.stack);
+  render();
+  if (stack.includes('jadwal') && state.tanggal) pilihTanggal(state.tanggal);
+  if (stack.includes('akun') && state.user) muatRiwayat();
+  if (stack.includes('admin')) muatAdmin();
+  return true;
 }
 const go = (name) => { stack.push(name); render(); };
 const back = () => { if (stack.length > 1) { stack.pop(); render(); } };
@@ -383,25 +447,36 @@ const SCREENS = {
 
   // 2. PILIH LAYANAN
   layanan: {
-    view: () => `
+    view: () => {
+      // Instalasi Windows dipesan terpisah: tidak bisa digabung dengan layanan lain
+      const win = adaWindows();
+      const lain = state.pilihan.size > 0 && !win;
+      return `
       ${topbar('Pilih Layanan')}
       <div class="content">
         <ul class="list">
-          ${state.layanan.map((l) => `
-            <li><label class="opt">
-              <input type="checkbox" value="${l.id}" ${state.pilihan.has(l.id) ? 'checked' : ''}>
+          ${state.layanan.map((l) => {
+            const kunci = !state.pilihan.has(l.id) && (l.kode === 'WIN' ? lain : win);
+            return `
+            <li><label class="opt${kunci ? ' terkunci' : ''}">
+              <input type="checkbox" value="${l.id}" ${state.pilihan.has(l.id) ? 'checked' : ''} ${kunci ? 'disabled' : ''}>
               <span class="box">${ICON.check}</span>
               <span class="svc-icon">${ICON[l.ikon] || ICON.laptop}</span>
               <span class="opt-text"><b>${esc(l.nama)}</b></span>
-            </label></li>`).join('')}
+            </label></li>`;
+          }).join('')}
         </ul>
+        ${win || lain ? '<p class="hint">Instalasi Windows dipesan terpisah dan tidak bisa digabung dengan layanan lain.</p>' : ''}
       </div>
-      ${actions('Lanjut', 'ke-paket', state.pilihan.size === 0)}`,
+      ${actions('Lanjut', 'ke-paket', state.pilihan.size === 0)}`;
+    },
     mount() {
       $app.querySelectorAll('input[type=checkbox]').forEach((cb) => cb.addEventListener('change', () => {
         const id = Number(cb.value);
         cb.checked ? state.pilihan.add(id) : state.pilihan.delete(id);
-        $app.querySelector('[data-act="ke-paket"]').disabled = state.pilihan.size === 0;
+        // render ulang supaya layanan yang bentrok terkunci; fokus dikembalikan untuk pengguna keyboard
+        render();
+        $app.querySelector(`input[type=checkbox][value="${id}"]`).focus();
       }));
     },
   },
@@ -412,13 +487,13 @@ const SCREENS = {
       ${topbar('Pilih Paket')}
       <div class="content">
         <ul class="list">
-          ${state.paket.map((p) => `
+          ${paketTersedia().map((p) => `
             <li><label class="opt">
               <input type="radio" name="paket" value="${p.id}" ${state.paketId === p.id ? 'checked' : ''}>
               <span class="radio"></span>
               <span class="opt-text">
-                <b>${esc(p.nama)}</b>
-                <span class="harga">${rupiah(p.harga)}${p.durasi_bulan === 1 ? ' / unit' : ''}${p.diskon_persen ? ` (${p.diskon_persen}% off)` : ''}</span>
+                ${adaWindows() ? `<b>${rupiah(p.harga)} / unit</b>` : `<b>${esc(p.nama)}</b>
+                <span class="harga">${rupiah(p.harga)}${p.durasi_bulan === 1 ? ' / unit' : ''}${p.diskon_persen ? ` (${p.diskon_persen}% off)` : ''}</span>`}
               </span>
             </label></li>`).join('')}
         </ul>
@@ -525,11 +600,11 @@ const SCREENS = {
         <div class="content">
           <dl class="summary">
             <dt>Layanan</dt><dd>${layananDipilih().map((l) => esc(l.nama)).join(' + ')}</dd>
-            <dt>Paket</dt><dd>${esc(p.nama)}</dd>
+            <dt>Paket</dt><dd>${adaWindows() ? `${rupiah(p.harga)} / unit` : esc(p.nama)}</dd>
             <dt>Jadwal</dt><dd>${tglTampil(state.tanggal)}<small>Pukul ${jamTampil(state.jam)}</small></dd>
             <dt>Lokasi</dt><dd>${esc(state.form.alamat.trim())}</dd>
             <hr>
-            <dt>Total</dt><dd class="total">${rupiah(total)} / ${per(p.durasi_bulan)}</dd>
+            <dt>Total</dt><dd class="total">${rupiah(total)}${adaWindows() ? '' : ` / ${per(p.durasi_bulan)}`}</dd>
           </dl>
         </div>
         ${actions(state.sending ? 'Mengirim…' : 'Konfirmasi', 'kirim', state.sending)}`;
@@ -542,9 +617,50 @@ const SCREENS = {
       <div class="done">
         <div class="ok">${ICON.check}</div>
         <h2>Pesanan Berhasil!</h2>
-        <p>Tim kami akan menghubungi Anda<br>untuk konfirmasi.</p>
+        <p>Kode pesanan <b>${esc(state.hasil.kode_pesanan)}</b><br>Bukti pembayaran sudah kami terima dan sedang dicek.
+        Tim kami akan menghubungi Anda untuk konfirmasi.</p>
         <button class="btn outline" data-act="beranda">Kembali ke Beranda</button>
       </div>`,
+  },
+
+  // PEMBAYARAN QRIS (statis): pelanggan scan, bayar, lalu upload bukti untuk dicek admin
+  bayar: {
+    view: () => {
+      const B = state.bayar;
+      const lunas = B.status_bayar === 'lunas';
+      const pesananBaru = state.hasil?.kode_pesanan === B.kode && B.status_bayar === 'belum';
+      return `
+        ${topbar('Pembayaran QRIS')}
+        <div class="content">
+          ${pesananBaru ? `<p class="warn" style="margin-bottom:14px">Pesanan Anda sudah tercatat. Selesaikan pembayaran agar pesanan diproses.
+            ${state.user ? '' : 'Pesanan tanpa akun tidak muncul di riwayat, jadi bayar sekarang selagi halaman ini terbuka.'}</p>` : ''}
+          <div class="card-row" style="margin-bottom:14px"><b>${esc(B.kode)}</b>${badgeBayar(B.status_bayar)}</div>
+          <div class="qris">
+            <img id="qris-img" src="qris.png" alt="Kode QRIS BoysClub IT">
+            ${lunas ? '' : `<a class="btn outline small" id="qris-unduh" href="qris.png" download="QRIS-BoysClub-IT-${esc(B.kode)}.png">${ICON.download} Download QRIS</a>`}
+            <p class="warn" id="qris-kosong" hidden>Gambar QRIS belum dipasang. Admin perlu menyimpan gambar QRIS di <b>public/qris.png</b>.</p>
+          </div>
+          <dl class="summary"><dt>Total bayar</dt><dd class="total">${rupiah(B.total)}</dd></dl>
+          ${lunas ? '<p class="hint">Pembayaran pesanan ini sudah lunas. Terima kasih.</p>' : `
+            <ol class="langkah">
+              <li>Scan QRIS di atas dengan m-banking atau e-wallet. Kalau membuka aplikasi ini di HP yang sama, download QRIS lalu pilih gambarnya lewat menu "Upload QR" di aplikasi pembayaran.</li>
+              <li>Bayar tepat <b>${rupiah(B.total)}</b>.</li>
+              <li>Upload screenshot bukti pembayaran di bawah ini.</li>
+            </ol>
+            ${B.status_bayar === 'menunggu' && !B.gambar ? '<p class="hint">Bukti sudah dikirim dan sedang dicek admin. Kirim ulang hanya jika fotonya salah.</p>' : ''}
+            <label class="btn outline">${B.gambar ? 'Ganti Foto' : 'Pilih Foto Bukti'}<input type="file" id="bukti" accept="image/*" hidden></label>
+            ${B.gambar ? `<img class="bukti" src="${esc(B.gambar)}" alt="Pratinjau bukti pembayaran">` : ''}`}
+        </div>
+        ${lunas ? '' : actions(B.sending ? 'Mengirim…' : 'Kirim Bukti Pembayaran', 'kirim-bukti', !B.gambar || B.sending)}`;
+    },
+    mount() {
+      $app.querySelector('#qris-img').addEventListener('error', (e) => {
+        e.target.hidden = true;
+        $app.querySelector('#qris-unduh')?.remove();
+        $app.querySelector('#qris-kosong').hidden = false;
+      });
+      $app.querySelector('#bukti')?.addEventListener('change', (e) => pilihBukti(e.target.files[0]));
+    },
   },
 
   // Tab "Layanan" - katalog layanan & harga
@@ -623,6 +739,12 @@ const SCREENS = {
             ${tglTampil(p.jadwal_tanggal)}, pukul ${jamTampil(p.jadwal_jam)} · ${esc(p.lokasi)}
             ${p.catatan_admin ? `<br><i>Catatan: ${esc(p.catatan_admin)}</i>` : ''}
           </div>
+          <div class="card-row" style="margin-top:10px">
+            ${badgeBayar(p.status_bayar)}
+            ${p.status_bayar !== 'lunas' && p.status !== 'dibatalkan'
+              ? `<button class="btn outline small" data-act="bayar-riwayat" data-kode="${esc(p.kode_pesanan)}">${p.status_bayar === 'belum' ? 'Bayar dengan QRIS' : 'Lihat Pembayaran'}</button>`
+              : ''}
+          </div>
         </div>`).join('');
 
       const pr = u.profil;
@@ -691,7 +813,10 @@ async function kirimPesanan() {
     state.sending = false;
     state.riwayat = null;
     if (state.user) api('/api/auth/me').then((u) => { if (u) state.user = u; }).catch(() => {}); // profil ikut diperbarui
-    stack.length = 0; stack.push('selesai'); render();
+    // Pesanan sudah tercatat -> langsung ke pembayaran; tombol kembali menuju Beranda, bukan ke form lagi
+    stack.length = 0; stack.push('beranda');
+    const h = state.hasil;
+    bukaBayar(h.kode_pesanan, h.total_harga, h.status_bayar, h.no_hp);
   } catch (err) {
     state.sending = false;
     if (err.status === 401) return; // sudah ditangani sesiBerakhir()
@@ -700,6 +825,69 @@ async function kirimPesanan() {
       while (stack.length && stack[stack.length - 1] !== 'jadwal') stack.pop();
       pilihTanggal(state.tanggal);
     } else { render(); toast(err.message); }
+  }
+}
+
+function bukaBayar(kode, total, status_bayar, no_hp) {
+  state.bayar = { kode, total, status_bayar, no_hp, gambar: null, sending: false };
+  go('bayar');
+}
+
+// Foto dari kamera HP bisa beberapa MB: dikecilkan ke maks. 1280 px dan JPEG
+// supaya muat di batas upload server (800 KB) dan tidak memberatkan database.
+async function kecilkanGambar(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const skala = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * skala);
+    canvas.height = Math.round(img.naturalHeight * skala);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; // latar PNG transparan jadi putih, bukan hitam
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.8);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function pilihBukti(file) {
+  if (!file) return;
+  try {
+    const gambar = await kecilkanGambar(file);
+    if (gambar.length > 780 * 1024) return toast('Foto terlalu besar. Coba kirim screenshot saja.');
+    state.bayar.gambar = gambar;
+    render();
+  } catch {
+    toast('File tersebut tidak bisa dibaca sebagai gambar.');
+  }
+}
+
+async function kirimBukti() {
+  const B = state.bayar;
+  if (B.sending || !B.gambar) return;
+  B.sending = true; render();
+  try {
+    const { status_bayar } = await api(`/api/pesanan/${encodeURIComponent(B.kode)}/bukti`, {
+      method: 'POST', body: JSON.stringify({ gambar: B.gambar, no_hp: B.no_hp }),
+    });
+    Object.assign(B, { status_bayar, gambar: null, sending: false });
+    const r = Array.isArray(state.riwayat) && state.riwayat.find((p) => p.kode_pesanan === B.kode);
+    if (r) r.status_bayar = status_bayar;
+    if (state.hasil?.kode_pesanan === B.kode) { // alur pesan baru: selesai setelah bayar
+      state.hasil.status_bayar = status_bayar;
+      stack.length = 0; stack.push('selesai'); render();
+      return;
+    }
+    render();
+    toast('Bukti terkirim. Admin akan memverifikasi pembayaran Anda.');
+  } catch (err) {
+    B.sending = false;
+    if (err.status !== 401) { render(); toast(err.message); }
   }
 }
 
@@ -734,7 +922,7 @@ async function muatAdmin() {
   try {
     const [r, p] = await Promise.all([api('/api/admin/ringkasan'), api('/api/admin/pesanan')]);
     state.admin.ringkasan = r; state.admin.pesanan = p;
-    if (stack[stack.length - 1] === 'admin') render();
+    if (['admin', 'adminDetail'].includes(stack[stack.length - 1])) render();
   } catch (e) {
     if (e.status === 403) { state.user.admin = false; tab('akun'); }
     if (e.status !== 401) toast(e.message);
@@ -770,6 +958,34 @@ async function simpanAdmin() {
   }
 }
 
+async function lihatBukti() {
+  try {
+    state.admin.bukti = await api(`/api/admin/pesanan/${state.admin.detailId}/bukti`);
+    render();
+  } catch (e) {
+    if (e.status !== 401) toast(e.message);
+  }
+}
+
+async function ubahStatusBayar(nilai) {
+  const A = state.admin;
+  const tanya = nilai === 'lunas'
+    ? 'Tandai pesanan ini LUNAS? Pastikan uang sudah masuk ke rekening QRIS.'
+    : 'Tolak bukti ini? Pelanggan harus mengupload bukti baru.';
+  if (!confirm(tanya)) return;
+  try {
+    const baru = await api(`/api/admin/pesanan/${A.detailId}/bayar`, {
+      method: 'PATCH', body: JSON.stringify({ status_bayar: nilai }),
+    });
+    A.pesanan = A.pesanan.map((p) => (p.id === baru.id ? baru : p));
+    if (nilai === 'belum') A.bukti = null;
+    render();
+    toast(nilai === 'lunas' ? 'Pembayaran ditandai lunas.' : 'Bukti pembayaran ditolak.');
+  } catch (e) {
+    if (e.status !== 401) toast(e.message);
+  }
+}
+
 Object.assign(SCREENS, {
   // Tab "Admin" - ringkasan & daftar pesanan
   admin: {
@@ -802,7 +1018,7 @@ Object.assign(SCREENS, {
               <div class="card-row"><b>${esc(p.kode_pesanan)}</b><span class="status ${p.status}">${p.status}</span></div>
               <div class="meta">
                 <b>${esc(p.nama_lengkap)}</b> · ${esc(p.layanan)}<br>
-                ${tglTampil(p.jadwal_tanggal)}, ${jamTampil(p.jadwal_jam)} · ${rupiah(p.total_harga)}
+                ${tglTampil(p.jadwal_tanggal)}, ${jamTampil(p.jadwal_jam)} · ${rupiah(p.total_harga)} · ${LABEL_BAYAR[p.status_bayar]}
               </div>
             </button>`).join('')}
         </div>`;
@@ -813,6 +1029,7 @@ Object.assign(SCREENS, {
   adminDetail: {
     view() {
       const A = state.admin, p = pesananAktif();
+      if (!A.pesanan) return `${topbar('Detail Pesanan')}<div class="content"><p class="empty">Memuat…</p></div>`;
       if (!p) return `${topbar('Detail Pesanan')}<div class="content"><p class="empty">Pesanan tidak ditemukan.</p></div>`;
       const pesanWa = `Halo ${p.nama_lengkap}, kami dari BoysClub IT ingin mengonfirmasi pesanan ${p.kode_pesanan} `
         + `(${p.layanan}) pada ${tglTampil(p.jadwal_tanggal)} pukul ${jamTampil(p.jadwal_jam)} di ${p.lokasi}.`;
@@ -834,6 +1051,17 @@ Object.assign(SCREENS, {
             <dt>Total</dt><dd class="total">${rupiah(p.total_harga)} / ${per(p.durasi_bulan)}</dd>
           </dl>
           <a class="btn wa" href="${waLink(p.no_hp, pesanWa)}" target="_blank" rel="noopener">${ICON.wa} Hubungi via WhatsApp</a>
+          <div class="section-label">Pembayaran QRIS</div>
+          <div class="card-row">
+            ${badgeBayar(p.status_bayar)}
+            ${p.status_bayar === 'menunggu' && !A.bukti ? '<button class="btn outline small" data-act="admin-bukti">Lihat Bukti</button>' : ''}
+          </div>
+          ${A.bukti ? `<img class="bukti" src="${esc(A.bukti.gambar)}" alt="Bukti pembayaran ${esc(p.kode_pesanan)}"><p class="hint">Dikirim ${esc(A.bukti.dikirim_pada)}</p>` : ''}
+          ${p.status_bayar === 'lunas' ? '' : `
+            <div class="admin-btns" style="margin-top:10px">
+              <button class="btn outline small" data-act="admin-bayar" data-nilai="lunas">${ICON.check} Tandai Lunas</button>
+              ${p.status_bayar === 'menunggu' ? '<button class="btn outline small" data-act="admin-bayar" data-nilai="belum">Tolak Bukti</button>' : ''}
+            </div>`}
           <div class="section-label">Ubah Status</div>
           <div class="status-pick">
             ${STATUS.map((st) => `<button data-act="admin-status" data-status="${st}" class="${A.draft.status === st ? 'aktif' : ''}">${st}</button>`).join('')}
@@ -861,7 +1089,10 @@ $app.addEventListener('click', (e) => {
     case 'back': return back();
     case 'menu': return bukaMenu();
     case 'mulai': return mulaiPesan();
-    case 'ke-paket': return state.pilihan.size ? go('paket') : toast('Pilih minimal satu layanan.');
+    case 'ke-paket':
+      if (!state.pilihan.size) return toast('Pilih minimal satu layanan.');
+      sesuaikanPaket();
+      return go('paket');
     case 'unit-': state.unit = Math.max(1, state.unit - 1); return render();
     case 'unit+': state.unit = Math.min(100, state.unit + 1); return render();
     case 'ke-jadwal': return go('jadwal');
@@ -871,6 +1102,12 @@ $app.addEventListener('click', (e) => {
     case 'ke-konfirmasi': return keKonfirmasi();
     case 'kirim': return kirimPesanan();
     case 'beranda': resetPesanan(); return tab('beranda');
+    // --- pembayaran QRIS
+    case 'bayar-riwayat': {
+      const p = state.riwayat.find((x) => x.kode_pesanan === t.dataset.kode);
+      return bukaBayar(p.kode_pesanan, p.total_harga, p.status_bayar);
+    }
+    case 'kirim-bukti': return kirimBukti();
     // --- akun
     case 'auth-mode':
       if (state.auth.mode !== t.dataset.mode) { state.auth.mode = t.dataset.mode; state.auth.errors = {}; render(); }
@@ -886,8 +1123,11 @@ $app.addEventListener('click', (e) => {
       const p = state.admin.pesanan.find((x) => x.id === Number(t.dataset.id));
       state.admin.detailId = p.id;
       state.admin.draft = { status: p.status, catatan: p.catatan_admin || '' };
+      state.admin.bukti = null;
       return go('adminDetail');
     }
+    case 'admin-bukti': return lihatBukti();
+    case 'admin-bayar': return ubahStatusBayar(t.dataset.nilai);
     case 'admin-status': // ubah di tempat tanpa render ulang agar posisi scroll tidak lompat
       state.admin.draft.status = t.dataset.status;
       $app.querySelectorAll('[data-act="admin-status"]').forEach((b) => b.classList.toggle('aktif', b === t));
@@ -905,10 +1145,14 @@ $app.addEventListener('click', (e) => {
     ]);
     resetPesanan();
     if (location.hash === '#admin') {
+      history.replaceState(null, '', location.pathname); // refresh berikutnya memakai posisi tersimpan
       if (state.user?.admin) bukaAdmin();
       else if (state.user) { tab('akun'); toast('Akun ini tidak memiliki akses admin.'); }
       else { stack.push('beranda'); mintaMasuk('admin'); }
-    } else tab('beranda');
+    } else if (!pulihkanPosisi()) {
+      resetPesanan();
+      tab('beranda');
+    }
   } catch {
     const lewatFile = location.protocol === 'file:';
     $app.innerHTML = `

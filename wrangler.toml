@@ -1,0 +1,23 @@
+# Pengaturan deploy BoysClub IT di Cloudflare Workers (gratis)
+# Rahasia TIDAK ditulis di sini. Isi di dashboard Cloudflare:
+#   Workers & Pages > boysclub-it > Settings > Variables and Secrets
+#   TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, ADMIN_EMAILS, ADMIN_KODE
+name = "boysclub-it"
+main = "cloudflare/worker.js"
+compatibility_date = "2025-09-15"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "public"
+not_found_handling = "none"
+
+[alias]
+"iconv-lite" = "./cloudflare/iconv-lite-ringan.js"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.sql"]
+fallthrough = false
+
+[observability]
+enabled = true
